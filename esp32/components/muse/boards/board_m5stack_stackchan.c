@@ -95,6 +95,11 @@
 /* Idle settles in the center for this many motion loops (40 ms each, ~1.4 s) before it lets go of torque */
 #define IDLE_SETTLE_LOOPS      35
 
+/* Speech is bookended by two nods (the gesture's dip and period, twice) and is still in between:
+ * local change (mitsut), replacing the continuous voice-level sway. */
+#define SPEECH_NOD_MS          1400
+#define SPEECH_NOD_DIP         38     /* ~12 degrees down and back, as the nod gesture */
+
 /* Feetech SCSCL registers & instructions */
 #define SCS_INST_READ          0x02
 #define SCS_INST_WRITE         0x03
@@ -1272,6 +1277,7 @@ static void stackchan_motion_task(void *arg)
     bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
     bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
     int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
+    int64_t speech_nod_start_us = -1;   /* when the speech bookend nods began; -1: none running */
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
@@ -1332,6 +1338,7 @@ static void stackchan_motion_task(void *arg)
                 quiet = true;
             }
             muse_light_dark();
+            speech_nod_start_us = -1;   /* the dark ends the bookend nods too */
             continue;
         }
         bool woke = quiet;   /* as on a mode change: the mode takes torque back */
@@ -1353,6 +1360,12 @@ static void stackchan_motion_task(void *arg)
 
         if (mode != prev_mode || woke) {
             ESP_LOGD(TAG, "Mode changed: %d -> %d", prev_mode, mode);
+
+            /* Speech starting or ending: two nods, then still (below). Not into the dark, which
+             * the branch above already handled. */
+            if (mode != prev_mode && (mode == MUSE_MODE_SPEAKING || prev_mode == MUSE_MODE_SPEAKING)) {
+                speech_nod_start_us = now;
+            }
 
             /* Re-enable torque when leaving idle into an active state */
             if (mode != MUSE_MODE_IDLE && mode != MUSE_MODE_OFF && !low_battery) {
@@ -1464,11 +1477,9 @@ static void stackchan_motion_task(void *arg)
                 }
                 break;
             }
-            /* Expressive conversational micro-movements synced with voice level */
-            float nod = sinf(t * 7.5f) * (10.0f + 22.0f * level);
-            float tilt = sinf(t * 3.2f) * (12.0f + 28.0f * level);
-            target_pitch = PITCH_CENTER + 10 + (int)nod;
-            target_yaw = YAW_CENTER + (int)tilt;
+            /* Still while speaking: the two nods at either end (below) are the whole motion. */
+            target_pitch = PITCH_CENTER;
+            target_yaw = YAW_CENTER;
 
             /* Cheerful friendly turquoise LEDs reacting to speech level */
             uint8_t brightness = (uint8_t)(35 + 75.0f * level);
@@ -1496,6 +1507,24 @@ static void stackchan_motion_task(void *arg)
         if (still) {
             target_yaw = sent_yaw;
             target_pitch = sent_pitch;
+        }
+        /* The speech bookends: two nods around the centre, over the patterns' goal and over
+         * listening's hold (speech ending into a listen still gets its nods). Muse's own moves
+         * below still take the head over these. */
+        bool speech_nodding = false;
+        if (speech_nod_start_us >= 0 && !low_battery) {
+            int64_t nod_elapsed_ms = (now - speech_nod_start_us) / 1000;
+            /* 80 ms past the end at the centre, so a goal-sending loop (every other one) sends it:
+             * a listen after the nods then holds the centre, not the last dip. */
+            if (nod_elapsed_ms < SPEECH_NOD_MS + 80) {
+                float nod_ms = nod_elapsed_ms > SPEECH_NOD_MS ? SPEECH_NOD_MS : (float)nod_elapsed_ms;
+                float phase = 6.28318531f * nod_ms / (SPEECH_NOD_MS / 2);
+                target_yaw = YAW_CENTER;
+                target_pitch = PITCH_CENTER - (int)(SPEECH_NOD_DIP * (1.0f - cosf(phase)) * 0.5f);
+                speech_nodding = true;
+            } else {
+                speech_nod_start_us = -1;
+            }
         }
         bool muse = !low_battery && !still &&
                     muse_head(now, torque_was_on, sent_yaw, sent_pitch, target_yaw, target_pitch, &muse_yaw,
@@ -1538,7 +1567,7 @@ static void stackchan_motion_task(void *arg)
             sent_pitch = target_pitch;
         } else if (torque_active && !low_battery && (tick % 2 == 0)) {
             /* Update servo positions smoothly only when torque is active and not low battery */
-            if (!still && muse_cancel_if_still()) {
+            if (!still && !speech_nodding && muse_cancel_if_still()) {
                 target_yaw = sent_yaw;   /* a talk began during Muse's servo reads this loop: the head holds */
                 target_pitch = sent_pitch;
             }

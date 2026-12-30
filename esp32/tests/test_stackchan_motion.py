@@ -506,8 +506,9 @@ static int held_still(int at, int n, int yaw, int pitch) {
 }
 
 /* Listening holds the head still, torque on, on the goals sent last before it: the centre from a settled idle,
- * and from a reply wherever its last sent goal left the head (not the goal its last loop computed and didn't
- * send), for 4 s each. The fake clock moves 40 ms a loop, so a nod or tilt would show in the goals. */
+ * for 4 s. Speech (local change) is two nods at its start, still at the centre while it lasts, and two nods
+ * again as it ends into a listen; after those, the listen holds the centre. The fake clock moves 40 ms a
+ * loop, so a nod or tilt would show in the goals. */
 static void listening_holds_still(void) {
     g_fake = true;
     g_now = 1000000;
@@ -519,14 +520,29 @@ static void listening_holds_still(void) {
     assert(held_still(at, 100, YAW_CENTER, PITCH_CENTER) == 2 &&
            count_of(at, TORQUE, SERVO_ID_YAW, 1) == 1 && count_of(at, TORQUE, SERVO_ID_PITCH, 1) == 1);
     g_mode = MUSE_MODE_SPEAKING;
-    loops(30);
-    do { at = g_nwrites; loops(1); } while (count(at, GOAL));   /* end on a loop whose goal wasn't sent */
-    int yaw = last_goal(g_nwrites, SERVO_ID_YAW), pitch = last_goal(g_nwrites, SERVO_ID_PITCH);
-    assert(yaw != YAW_CENTER && pitch != PITCH_CENTER);   /* the reply left the head off the centre */
+    at = g_nwrites;
+    loops(100);   /* 4 s: the start nods, then still */
+    int lo = PITCH_CENTER;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind != GOAL) continue;
+        if (g_writes[i].id == SERVO_ID_YAW) assert(g_writes[i].value == YAW_CENTER);   /* no tilt */
+        if (g_writes[i].id == SERVO_ID_PITCH && g_writes[i].value < lo) lo = g_writes[i].value;
+    }
+    assert(lo <= PITCH_CENTER - 30);   /* the nods dipped */
+    assert(last_goal(g_nwrites, SERVO_ID_PITCH) == PITCH_CENTER);   /* and settled at the centre */
     g_mode = MUSE_MODE_LISTENING;
     at = g_nwrites;
+    loops(40);   /* the end nods play into the listen */
+    lo = PITCH_CENTER;
+    for (int i = at; i < g_nwrites; i++) {
+        if (g_writes[i].kind == GOAL && g_writes[i].id == SERVO_ID_PITCH && g_writes[i].value < lo) {
+            lo = g_writes[i].value;
+        }
+    }
+    assert(lo <= PITCH_CENTER - 30);
+    at = g_nwrites;
     loops(100);
-    assert(held_still(at, 100, yaw, pitch) == 0);   /* torque stays on */
+    assert(held_still(at, 100, YAW_CENTER, PITCH_CENTER) == 0);   /* torque stays on */
 }
 
 /* Two stalls in opposite directions: the head stuck at 706 on its way down to the centre, then, found below that
